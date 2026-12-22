@@ -160,6 +160,17 @@ def test_post_action_capture_timeout_fallback_warns_model_not_to_retry_toggle(tm
     assert elapsed < 1.5
 
 
+def _reply_with_frame(ws, request_id: str, seq: int, jpeg: bytes) -> None:
+    # A synthetic reply in the same Windows clock tick can share the request's
+    # timestamp. Let the clock advance so the frame is strictly newer.
+    time.sleep(time.get_clock_info("time").resolution)
+    ws.send_bytes(MEDIA_HEADER.pack(1, 0.4, seq) + jpeg)
+    ws.send_json({
+        "type": "media.frame.result",
+        "data": {"request_id": request_id, "ok": True, "seq": seq},
+    })
+
+
 def test_app_session_requests_on_demand_fresh_frame_after_action(tmp_path):
     old_jpg = _jpeg((10, 10, 10))
     new_jpg = _jpeg((240, 230, 60))
@@ -206,15 +217,7 @@ def test_app_session_requests_on_demand_fresh_frame_after_action(tmp_path):
                         })
                 elif ev["type"] == "media.frame.request":
                     fresh_request_seen = True
-                    req_id = ev["data"]["request_id"]
-                    # App answers with a freshly captured paused frame.
-                    ws.send_bytes(MEDIA_HEADER.pack(1, 0.4, 9) + new_jpg)
-                    ws.send_json({
-                        "type": "media.frame.result",
-                        "id": "fr_result",
-                        "ts": 0.41,
-                        "data": {"request_id": req_id, "ok": True, "seq": 9},
-                    })
+                    _reply_with_frame(ws, ev["data"]["request_id"], 9, new_jpg)
                 if ev["type"] == "task.updated" and ev["data"]["state"] == "done":
                     break
 
@@ -223,6 +226,64 @@ def test_app_session_requests_on_demand_fresh_frame_after_action(tmp_path):
             shown_b64 = _last_image_b64(llm.fast_messages[1])
             assert shown_b64 == base64.b64encode(new_jpg).decode("ascii")
             assert "could NOT be confirmed as fresh" not in _prompt_text(llm.fast_messages[1])
+
+
+class _WaitLLM(_ToggleLLM):
+    async def stream_fast_action(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
+        self.fast_messages.append(list(messages))
+        yield "wait 50\n" if len(self.fast_messages) == 1 else 'done "loaded"\n'
+
+
+def test_paused_text_task_pulls_fresh_frames_at_start_and_after_wait(tmp_path):
+    cfg = AppConfig(vad=VADConfig(backend="energy"))
+    cfg.context.runs_dir = str(tmp_path)
+    cfg.agent.dry_run = False
+    llm = _WaitLLM()
+    rt = SkyDiveRuntime(cfg, llm=llm, asr=MockASR(), history=HistoryStore(tmp_path, session_id="paused"))
+    baseline = _jpeg((10, 20, 30))
+    fresh = [_jpeg((40, 50, 60)), _jpeg((70, 80, 90))]
+
+    with TestClient(create_app(runtime=rt)) as client, client.websocket_connect("/v1/session") as ws:
+        ws.send_json({"type": "session.create", "data": {
+            "mode": "drive", "live": False, "capabilities": ["fresh_frame"],
+        }})
+        # A paused client keeps its last frame but only sends new ones on request.
+        ws.send_bytes(MEDIA_HEADER.pack(1, 0.1, 1) + baseline)
+        ws.send_json({"type": "input.text.append", "data": {"text": "Wait for the page to load"}})
+        pulls = 0
+        for _ in range(40):
+            ev = ws.receive_json()
+            if ev["type"] == "media.frame.request":
+                _reply_with_frame(ws, ev["data"]["request_id"], pulls + 2, fresh[pulls])
+                pulls += 1
+            elif ev["type"] == "computer.commands":
+                ws.send_json({"type": "computer.command.results", "data": {"results": [
+                    {"cmd_id": cmd["cmd_id"], "ok": True} for cmd in ev["data"]["cmds"]
+                ]}})
+            elif ev["type"] == "task.outcome":
+                assert ev["data"]["outcome"] == "completed"
+                break
+        else:
+            raise AssertionError("paused task did not finish")
+        assert pulls == 2
+        assert all("could NOT be confirmed as fresh" not in _prompt_text(msg) for msg in llm.fast_messages)
+        assert [_last_image_b64(msg) for msg in llm.fast_messages] == [
+            base64.b64encode(image).decode("ascii") for image in fresh
+        ]
+
+
+def test_initial_and_wait_warn_when_only_a_cached_frame_is_available(tmp_path):
+    cfg = AppConfig(vad=VADConfig(backend="energy"))
+    cfg.agent.post_action_fresh_timeout_ms = 0
+    cached = ScreenFrame(jpeg_bytes=_jpeg((10, 20, 30)), width=320, height=180, ts=time.time() - 60)
+    llm = _WaitLLM()
+    rt = SkyDiveRuntime(
+        cfg, llm=llm, asr=MockASR(), history=HistoryStore(tmp_path, session_id="wait-timeout"),
+        frame_provider=lambda seq: cached,
+    )
+    asyncio.run(rt.submit_text("Wait for the page to load", fresh_initial_frame=True))
+    assert "could NOT be confirmed as fresh" in _prompt_text(llm.fast_messages[0])
+    assert "could NOT be confirmed as fresh" in _prompt_text(llm.fast_messages[1])
 
 
 def test_post_action_frame_preserved_when_newer_motion_frames_arrive(tmp_path):
