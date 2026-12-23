@@ -244,6 +244,10 @@ def _collect_x11_window_chain(x11: Any, dpy: int, win_id: int) -> list[int]:
     return chain
 
 
+_X11_ERR_HANDLER_TYPE = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+_NOOP_X11_ERR_HANDLER = _X11_ERR_HANDLER_TYPE(lambda _dpy, _ev: 0)
+
+
 def _sync_x11_overlay_shape(win_id: int, bboxes: list[tuple[int, int, int, int]]) -> None:
     """On X11 desktop simulations (Xvfb / WSLg), cut out `TRANSPARENT_KEY` and make input click-through via XShape."""
     if sys.platform == "win32" or not win_id:
@@ -266,9 +270,13 @@ def _sync_x11_overlay_shape(win_id: int, bboxes: list[tuple[int, int, int, int]]
             ctypes.c_int,
             ctypes.c_int,
         ]
+        x11.XSetErrorHandler.argtypes = [ctypes.c_void_p]
+        x11.XSetErrorHandler.restype = ctypes.c_void_p
+        x11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
         dpy = x11.XOpenDisplay(None)
         if not dpy:
             return
+        prev_h = x11.XSetErrorHandler(ctypes.cast(_NOOP_X11_ERR_HANDLER, ctypes.c_void_p))
         try:
             targets = _collect_x11_window_chain(x11, dpy, int(win_id))
             rects: list[_XRectangle] = []
@@ -287,8 +295,9 @@ def _sync_x11_overlay_shape(win_id: int, bboxes: list[tuple[int, int, int, int]]
                     xext.XShapeCombineRectangles(dpy, target_xid, 0, 0, 0, arr, len(rects), 0, 0)
                 else:
                     xext.XShapeCombineRectangles(dpy, target_xid, 0, 0, 0, None, 0, 0, 0)
-            x11.XFlush(dpy)
+            x11.XSync(dpy, 0)
         finally:
+            x11.XSetErrorHandler(prev_h)
             x11.XCloseDisplay(dpy)
     except Exception:
         pass
@@ -313,6 +322,7 @@ class MiniSkydiveWindowsClient:
             self.tk = tk_module
         self.ws_url = ws_url
         self.max_edge = max_edge
+        self.jpeg_quality = 58
         self.owns_backend = bool(owns_backend)
         saved_init = _load_saved_win_settings()
         self.virtual_cursor_enabled = bool(saved_init.get("virtual_cursor", virtual_cursor))
@@ -491,16 +501,25 @@ class MiniSkydiveWindowsClient:
         ny = event.y_root - self._drag_origin[1]
         self.root.geometry(f"+{nx}+{ny}")
 
-    def _post_net(self, kind: str, payload: Any) -> None:
-        if self.net_loop and self.out_queue and not self.net_loop.is_closed():
-            self.net_loop.call_soon_threadsafe(self.out_queue.put_nowait, (kind, payload))
+    def _post_net(self, kind: str, payload: Any) -> bool:
+        loop, out_queue = self.net_loop, self.out_queue
+        if loop is None or out_queue is None or loop.is_closed():
+            return False
+        try:
+            # Bind to this connection's queue, never to a future connection.
+            loop.call_soon_threadsafe(out_queue.put_nowait, (kind, payload))
+        except RuntimeError:
+            return False
+        return True
 
     def _on_submit_text(self, _event: Any = None) -> None:
         txt = self.entry.get().strip()
         if not txt:
             return
-        self.entry.delete(0, "end")
-        self._post_net("json", {"type": "input.text.append", "data": {"text": txt}})
+        if self._post_net("json", {"type": "input.text.append", "data": {"text": txt}}):
+            self.entry.delete(0, "end")
+        else:
+            self._show_caption("Not sent: backend disconnected. Retry after reconnecting.")
 
     def _on_stop_clicked(self) -> None:
         self.clear_ink()
@@ -713,6 +732,16 @@ class MiniSkydiveWindowsClient:
         tk.Radiobutton(vcur_row, text="↖ Virtual AI Cursor ON", variable=vcur_var, value="1", bg="#111622", fg="#38BDF8", selectcolor="#1E293B").pack(side="left")
         tk.Radiobutton(vcur_row, text="Virtual Cursor OFF", variable=vcur_var, value="0", bg="#111622", fg="#94A3B8", selectcolor="#1E293B").pack(side="left", padx=12)
 
+        cap_sec = cfg_data.get("capture") if isinstance(cfg_data.get("capture"), dict) else {}
+        cap_edge_e = add_field(
+            "Capture max edge (640-3840)",
+            str(cap_sec.get("max_edge") if cap_sec.get("max_edge") is not None else self.max_edge),
+        )
+        cap_quality_e = add_field(
+            "Capture JPEG quality (30-95)",
+            str(cap_sec.get("jpeg_quality") if cap_sec.get("jpeg_quality") is not None else self.jpeg_quality),
+        )
+
         status_notice_lbl = tk.Label(
             win,
             text="" if backend_reachable else f"⚠ Local runtime is offline ({http_base}). Settings will be saved locally until backend starts.",
@@ -736,6 +765,17 @@ class MiniSkydiveWindowsClient:
             self.virtual_cursor_enabled = vcur_var.get() == "1"
             if not self.virtual_cursor_enabled:
                 self._clear_virtual_cursor()
+            cap_payload: dict[str, Any] = {}
+            edge_txt = str(cap_edge_e.get()).strip()
+            quality_txt = str(cap_quality_e.get()).strip()
+            try:
+                if edge_txt:
+                    cap_payload["max_edge"] = int(edge_txt)
+                if quality_txt:
+                    cap_payload["jpeg_quality"] = int(quality_txt)
+            except ValueError:
+                status_notice_lbl.configure(text="⚠ Capture values must be integers: max edge 640-3840, JPEG quality 30-95.")
+                return
             payload: dict[str, Any] = {
                 "dialect": dialect_var.get(),
                 "url": clean_url,
@@ -747,6 +787,8 @@ class MiniSkydiveWindowsClient:
                 payload["token"] = clean_key
             if clean_asr_key:
                 payload["asr"]["api_key"] = clean_asr_key
+            if cap_payload:
+                payload["capture"] = cap_payload
             persist_rec: dict[str, Any] = {
                 "dialect": dialect_var.get(),
                 "url": clean_url,
@@ -759,9 +801,14 @@ class MiniSkydiveWindowsClient:
                 persist_rec["token"] = clean_key
             if clean_asr_key:
                 persist_rec["asr_api_key"] = clean_asr_key
+            if "max_edge" in cap_payload:
+                persist_rec["capture_max_edge"] = cap_payload["max_edge"]
+            if "jpeg_quality" in cap_payload:
+                persist_rec["capture_jpeg_quality"] = cap_payload["jpeg_quality"]
             _save_win_settings(persist_rec)
             ok, err_msg = self._push_settings_to_backend(payload, tgt_var.get())
             if ok:
+                self._sync_runtime_config_from_backend()
                 win.destroy()
             else:
                 status_notice_lbl.configure(text=f"⚠ {err_msg}")
@@ -1036,6 +1083,13 @@ class MiniSkydiveWindowsClient:
             asr_sec["api_key"] = _clean_ascii_field(str(saved["asr_api_key"]))
         if asr_sec:
             cfg_payload["asr"] = asr_sec
+        cap_sec: dict[str, Any] = {}
+        if saved.get("capture_max_edge") is not None:
+            cap_sec["max_edge"] = saved["capture_max_edge"]
+        if saved.get("capture_jpeg_quality") is not None:
+            cap_sec["jpeg_quality"] = saved["capture_jpeg_quality"]
+        if cap_sec:
+            cfg_payload["capture"] = cap_sec
         try:
             if cfg_payload:
                 req1 = urllib.request.Request(
@@ -1056,12 +1110,38 @@ class MiniSkydiveWindowsClient:
         except Exception as exc:
             print(f"[WIN-SETTINGS] Startup hydrate warning: {exc}", flush=True)
 
+    def _sync_runtime_config_from_backend(self) -> None:
+        """Apply `/v1/config` runtime settings (`virtual_cursor`, `capture.max_edge` / `capture.jpeg_quality`)."""
+        http_base = self._http_base()
+        try:
+            with _NO_PROXY_OPENER.open(f"{http_base}/v1/config", timeout=2.0) as r:
+                cfg = json.loads(r.read())
+        except Exception as exc:
+            print(f"[WIN-CONFIG] config sync skipped: {exc}", flush=True)
+            return
+        if not isinstance(cfg, dict):
+            return
+        if isinstance(cfg.get("virtual_cursor"), bool):
+            self.virtual_cursor_enabled = bool(cfg["virtual_cursor"])
+        cap = cfg.get("capture")
+        if not isinstance(cap, dict):
+            return
+        try:
+            if cap.get("max_edge") is not None:
+                self.max_edge = max(640, min(3840, int(cap["max_edge"])))
+        except (TypeError, ValueError):
+            pass
+        try:
+            if cap.get("jpeg_quality") is not None:
+                self.jpeg_quality = max(30, min(95, int(cap["jpeg_quality"])))
+        except (TypeError, ValueError):
+            pass
+
     async def _network_main(self) -> None:
         import websockets
 
         _ensure_loopback_no_proxy()
         self.net_loop = asyncio.get_running_loop()
-        self.out_queue = asyncio.Queue()
         self._live_state_event = asyncio.Event()
         seq = 0
         t0 = time.monotonic()
@@ -1069,6 +1149,7 @@ class MiniSkydiveWindowsClient:
         while not self.stop_flag.is_set():
             try:
                 await asyncio.to_thread(self._hydrate_saved_settings_to_backend)
+                await asyncio.to_thread(self._sync_runtime_config_from_backend)
                 async with websockets.connect(self.ws_url, max_size=24 * 1024 * 1024) as ws:
                     self.ui_queue.put(("status", "Listening" if self.live_on else "Paused"))
                     await ws.send(json.dumps({
@@ -1095,13 +1176,15 @@ class MiniSkydiveWindowsClient:
                         await ws.send(json.dumps({"type": "live.start", "id": "win_live", "ts": 0.0, "data": {}}))
                     else:
                         await ws.send(json.dumps({"type": "live.stop", "id": "win_live_stop", "ts": 0.0, "data": {}}))
+                    # Keep pending input scoped to this socket.
+                    out_queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+                    self.out_queue = out_queue
 
                     latest_sent_frame: dict[str, ScreenFrame | None] = {"frame": None}
 
                     async def sender_loop() -> None:
-                        assert self.out_queue is not None
                         while not self.stop_flag.is_set():
-                            kind, payload = await self.out_queue.get()
+                            kind, payload = await out_queue.get()
                             if kind == "json":
                                 await ws.send(json.dumps(payload))
                             elif kind == "bytes":
@@ -1130,7 +1213,7 @@ class MiniSkydiveWindowsClient:
                                 frame = await asyncio.to_thread(
                                     capture_windows_screen,
                                     max_edge=self.max_edge,
-                                    jpeg_quality=58,
+                                    jpeg_quality=self.jpeg_quality,
                                     seq=seq + 1,
                                 )
                             except Exception:
@@ -1293,7 +1376,7 @@ class MiniSkydiveWindowsClient:
                                     fresh = await asyncio.to_thread(
                                         capture_windows_screen,
                                         max_edge=self.max_edge,
-                                        jpeg_quality=58,
+                                        jpeg_quality=self.jpeg_quality,
                                         seq=seq,
                                     )
                                     latest_sent_frame["frame"] = fresh
@@ -1338,11 +1421,16 @@ class MiniSkydiveWindowsClient:
                                     results.append({"cmd_id": cid, "ok": ok, "error": err, "exec_ms": exec_ms, "at": time.time()})
                                 await ws.send(json.dumps({"type": "computer.command.results", "data": {"results": results}}))
                     finally:
+                        self.out_queue = None
                         for t in tasks:
                             t.cancel()
                         await asyncio.gather(*tasks, return_exceptions=True)
             except Exception:
-                self.ui_queue.put(("status", "Offline"))
+                pass
+            finally:
+                self.out_queue = None
+            if not self.stop_flag.is_set():
+                self.ui_queue.put(("status", "Reconnecting"))
                 await asyncio.sleep(1.5)
 
     def run(self) -> None:
